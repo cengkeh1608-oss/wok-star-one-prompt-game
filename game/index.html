@@ -1,0 +1,330 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>WOK STAR — catch the flavor</title>
+<style>
+  html,body{margin:0;padding:0;background:#160b12;height:100%;overflow:hidden;
+    font-family:"Trebuchet MS",Verdana,sans-serif;-webkit-user-select:none;user-select:none}
+  #wrap{display:flex;align-items:center;justify-content:center;height:100%}
+  canvas{display:block;border-radius:14px;box-shadow:0 0 60px rgba(255,120,40,.35);
+    touch-action:none;cursor:pointer}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="1080" height="1920"></canvas></div>
+<script>
+"use strict";
+/* WOK STAR — one-prompt browser game.
+   Slide the wok, catch falling ingredients, chain combos.
+   chili +5 · egg +3 · noodle +1 · golden spatula +10 and +1 life.
+   Miss 3 and the kitchen closes. Every 8 catches raises the multiplier (max x5). */
+const cv = document.getElementById("game");
+const ctx = cv.getContext("2d");
+ctx.scale(2, 2);                       // logical field is 540 x 960
+const W = 540, H = 960;
+
+/* ---------- tiny seeded RNG (demo mode replays identically) ---------- */
+let seed = (Math.random() * 1e9) >>> 0;
+function rnd() {
+  seed |= 0; seed = (seed + 0x6D2B79F5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+}
+const rr = (a, b) => a + rnd() * (b - a);
+
+/* ---------- game state ---------- */
+const TYPES = [
+  { kind: "chili",   val: 5,  w: 0.30 },
+  { kind: "egg",     val: 3,  w: 0.34 },
+  { kind: "noodle",  val: 1,  w: 0.30 },
+  { kind: "spatula", val: 10, w: 0.06 }
+];
+let S;
+function reset() {
+  S = {
+    mode: "title",            // title | play | over
+    t: 0, score: 0, best: +(localStorage.getItem("wokstar-best") || 0),
+    lives: 3, combo: 0, mult: 1,
+    wokX: W / 2, wokTX: W / 2,
+    items: [], parts: [], floats: [],
+    spawnIn: 0.4, spawnN: 0, caught: 0, missed: 0,
+    shake: 0, flash: 0, demo: false, overAt: 0
+  };
+}
+reset();
+
+/* ---------- input ---------- */
+function pointerX(e) {
+  const r = cv.getBoundingClientRect();
+  const cx = (e.touches ? e.touches[0].clientX : e.clientX);
+  return (cx - r.left) / r.width * W;
+}
+cv.addEventListener("pointermove", e => { if (!S.demo) S.wokTX = pointerX(e); });
+cv.addEventListener("pointerdown", e => {
+  if (!S.demo) S.wokTX = pointerX(e);
+  if (S.mode === "title") start();
+  else if (S.mode === "over" && S.t - S.overAt > 0.6) { reset(); start(); }
+});
+addEventListener("keydown", e => {
+  if (e.key === "ArrowLeft")  S.wokTX = Math.max(40, S.wokTX - 46);
+  if (e.key === "ArrowRight") S.wokTX = Math.min(W - 40, S.wokTX + 46);
+  if (e.key === " " || e.key === "Enter") {
+    if (S.mode === "title") start();
+    else if (S.mode === "over" && S.t - S.overAt > 0.6) { reset(); start(); }
+  }
+});
+function start() { S.mode = "play"; S.t = 0; }
+
+/* ---------- spawning ---------- */
+function pickType() {
+  let x = rnd();
+  for (const t of TYPES) { if (x < t.w) return t; x -= t.w; }
+  return TYPES[2];
+}
+function spawn() {
+  const tp = pickType();
+  S.spawnN++;
+  S.items.push({
+    kind: tp.kind, val: tp.val,
+    x: rr(46, W - 46), y: -30,
+    vy: rr(240, 320) + Math.min(190, S.t * 3.2),
+    rot: rr(-0.6, 0.6), vr: rr(-1.6, 1.6), n: S.spawnN
+  });
+}
+/* ---------- simulation ---------- */
+const WOK_Y = 852, WOK_HALF = 64;
+function burst(x, y, color, n) {
+  for (let i = 0; i < n; i++)
+    S.parts.push({ x, y, vx: rr(-160, 160), vy: rr(-320, -60), life: rr(0.35, 0.8), color, r: rr(3, 7) });
+}
+function floatText(x, y, text, color, big) {
+  S.floats.push({ x, y, text, color, big: !!big, life: 0.9 });
+}
+function step(dt) {
+  S.t += dt;
+  if (S.shake > 0) S.shake = Math.max(0, S.shake - dt * 3);
+  if (S.flash > 0) S.flash = Math.max(0, S.flash - dt * 2.2);
+
+  if (S.mode === "play") {
+    // demo AI: chase the lowest ingredient, ignore every 7th for drama
+    if (S.demo) {
+      let target = null;
+      for (const it of S.items)
+        if (it.n % 7 !== 3 && (!target || it.y > target.y)) target = it;
+      if (target) S.wokTX = target.x + Math.sin(S.t * 7) * 6;
+    }
+    const maxStep = 980 * dt;
+    const dx = S.wokTX - S.wokX;
+    S.wokX += Math.max(-maxStep, Math.min(maxStep, dx));
+
+    S.spawnIn -= dt;
+    if (S.spawnIn <= 0) {
+      spawn();
+      S.spawnIn = Math.max(0.30, 0.72 - S.t * 0.011) * rr(0.75, 1.25);
+    }
+
+    for (const it of S.items) {
+      it.y += it.vy * dt;
+      it.rot += it.vr * dt;
+      const caught = it.y > WOK_Y - 26 && it.y < WOK_Y + 30 && Math.abs(it.x - S.wokX) < WOK_HALF;
+      if (caught && !it.done) {
+        it.done = true; S.caught++;
+        S.combo++; S.mult = Math.min(5, 1 + Math.floor(S.combo / 8));
+        const gain = it.val * S.mult;
+        S.score += gain;
+        burst(it.x, WOK_Y - 10, it.kind === "spatula" ? "#ffd94d" : "#ffb35c", it.kind === "spatula" ? 26 : 12);
+        floatText(it.x, WOK_Y - 52, "+" + gain, it.kind === "spatula" ? "#ffd94d" : "#fff3d6", it.kind === "spatula");
+        if (it.kind === "spatula" && S.lives < 3) { S.lives++; floatText(S.wokX, WOK_Y - 96, "+1 LIFE", "#8dff9a", true); }
+        if (S.combo > 0 && S.combo % 8 === 0) floatText(W / 2, 300, "COMBO ×" + S.mult, "#ff8a5c", true);
+      }
+      if (!it.done && it.y > H + 40) {
+        it.done = true; S.missed++;
+        S.combo = 0; S.mult = 1; S.lives--;
+        S.shake = 1; S.flash = 1;
+        floatText(Math.min(W - 90, Math.max(90, it.x)), H - 120, "MISS!", "#ff5c6e", true);
+        if (S.lives <= 0) {
+          S.mode = "over"; S.overAt = S.t;
+          if (S.score > S.best) { S.best = S.score; localStorage.setItem("wokstar-best", S.best); }
+        }
+      }
+    }
+    S.items = S.items.filter(it => !it.done);
+  }
+
+  for (const p of S.parts) { p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 900 * dt; p.life -= dt; }
+  S.parts = S.parts.filter(p => p.life > 0);
+  for (const f of S.floats) { f.y -= 74 * dt; f.life -= dt; }
+  S.floats = S.floats.filter(f => f.life > 0);
+}
+
+/* ---------- drawing ---------- */
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+}
+function drawBackdrop() {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, "#2b1030"); g.addColorStop(0.55, "#571d33"); g.addColorStop(1, "#8a2c2c");
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  // lanterns
+  for (let i = 0; i < 5; i++) {
+    const x = 60 + i * 105, y = 132 + Math.sin(S.t * 1.3 + i * 1.7) * 6;
+    ctx.strokeStyle = "rgba(255,210,150,.5)"; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, y - 16); ctx.stroke();
+    const lg = ctx.createRadialGradient(x, y, 2, x, y, 30);
+    lg.addColorStop(0, "#ffe9a8"); lg.addColorStop(1, "#ff8a3c");
+    ctx.fillStyle = lg;
+    ctx.beginPath(); ctx.ellipse(x, y, 17, 13, 0, 0, 7); ctx.fill();
+  }
+  // counter
+  ctx.fillStyle = "#3d1520"; ctx.fillRect(0, H - 66, W, 66);
+  ctx.fillStyle = "#5c2233"; ctx.fillRect(0, H - 66, W, 8);
+}
+function drawWok() {
+  const x = S.wokX, y = WOK_Y;
+  // flame
+  const fl = 1 + Math.sin(S.t * 22) * 0.16;
+  ctx.fillStyle = "#ff7b2e";
+  ctx.beginPath(); ctx.ellipse(x, y + 34, 46 * fl, 15 * fl, 0, 0, 7); ctx.fill();
+  ctx.fillStyle = "#ffc93c";
+  ctx.beginPath(); ctx.ellipse(x, y + 32, 27 * fl, 9 * fl, 0, 0, 7); ctx.fill();
+  // steam
+  ctx.fillStyle = "rgba(255,255,255,.20)";
+  for (let i = 0; i < 3; i++) {
+    const sx = x - 26 + i * 26 + Math.sin(S.t * 3 + i * 2) * 5;
+    const sy = y - 26 - ((S.t * 46 + i * 22) % 44);
+    ctx.beginPath(); ctx.ellipse(sx, sy, 9, 13, 0, 0, 7); ctx.fill();
+  }
+  // wok body
+  ctx.fillStyle = "#23232e";
+  ctx.beginPath(); ctx.ellipse(x, y, WOK_HALF + 14, 26, 0, 0, Math.PI); ctx.fill();
+  ctx.fillStyle = "#3a3a4c";
+  ctx.beginPath(); ctx.ellipse(x, y, WOK_HALF + 14, 13, 0, 0, 7); ctx.fill();
+  ctx.fillStyle = "#14141c";
+  ctx.beginPath(); ctx.ellipse(x, y - 1, WOK_HALF, 9, 0, 0, 7); ctx.fill();
+  // handle
+  ctx.strokeStyle = "#23232e"; ctx.lineWidth = 9; ctx.lineCap = "round";
+  ctx.beginPath(); ctx.moveTo(x + WOK_HALF + 8, y + 2); ctx.lineTo(x + WOK_HALF + 44, y - 8); ctx.stroke();
+}
+function drawItem(it) {
+  ctx.save(); ctx.translate(it.x, it.y); ctx.rotate(it.rot);
+  if (it.kind === "chili") {
+    ctx.fillStyle = "#e8232a";
+    ctx.beginPath(); ctx.ellipse(0, 4, 11, 21, 0.5, 0, 7); ctx.fill();
+    ctx.fillStyle = "#ff6b5e";
+    ctx.beginPath(); ctx.ellipse(-3, 0, 4, 12, 0.5, 0, 7); ctx.fill();
+    ctx.strokeStyle = "#2fae4e"; ctx.lineWidth = 5; ctx.lineCap = "round";
+    ctx.beginPath(); ctx.moveTo(2, -14); ctx.quadraticCurveTo(10, -24, 16, -22); ctx.stroke();
+  } else if (it.kind === "egg") {
+    ctx.fillStyle = "#fff7ea";
+    ctx.beginPath(); ctx.ellipse(0, 0, 19, 14, 0, 0, 7); ctx.fill();
+    ctx.fillStyle = "#ffb520";
+    ctx.beginPath(); ctx.ellipse(0, 0, 8.5, 8.5, 0, 0, 7); ctx.fill();
+    ctx.fillStyle = "#ffd97a";
+    ctx.beginPath(); ctx.ellipse(-2.5, -2.5, 3, 3, 0, 0, 7); ctx.fill();
+  } else if (it.kind === "noodle") {
+    ctx.strokeStyle = "#ffd94d"; ctx.lineWidth = 5; ctx.lineCap = "round";
+    for (let i = -1; i <= 1; i++) {
+      ctx.beginPath();
+      ctx.moveTo(-14, i * 7);
+      ctx.bezierCurveTo(-5, i * 7 - 9, 5, i * 7 + 9, 14, i * 7);
+      ctx.stroke();
+    }
+    ctx.fillStyle = "#2fae4e";
+    ctx.beginPath(); ctx.ellipse(6, -9, 5, 3.4, 0.6, 0, 7); ctx.fill();
+  } else { // golden spatula
+    ctx.fillStyle = "#ffd94d";
+    roundRect(-11, -20, 22, 26, 6); ctx.fill();
+    ctx.fillStyle = "#e8a81c";
+    roundRect(-11, -20, 22, 8, 6); ctx.fill();
+    ctx.strokeStyle = "#e8a81c"; ctx.lineWidth = 6; ctx.lineCap = "round";
+    ctx.beginPath(); ctx.moveTo(0, 6); ctx.lineTo(0, 24); ctx.stroke();
+    ctx.fillStyle = "rgba(255,255,255,.75)";
+    ctx.beginPath(); ctx.ellipse(-4, -12, 3, 6, 0.3, 0, 7); ctx.fill();
+  }
+  ctx.restore();
+}
+function drawHUD() {
+  ctx.textAlign = "left";
+  ctx.fillStyle = "rgba(0,0,0,.55)"; roundRect(16, 14, 238, 86, 14); ctx.fill();
+  ctx.fillStyle = "#ffe9c9"; ctx.font = "700 17px 'Trebuchet MS',sans-serif";
+  ctx.fillText("SCORE", 32, 42);
+  ctx.font = "900 44px 'Trebuchet MS',sans-serif"; ctx.fillStyle = "#ffffff";
+  ctx.fillText(String(S.score), 32, 88);
+  ctx.textAlign = "right";
+  ctx.fillStyle = "rgba(0,0,0,.55)"; roundRect(W - 196, 14, 180, 86, 14); ctx.fill();
+  ctx.fillStyle = "#ffe9c9"; ctx.font = "700 17px 'Trebuchet MS',sans-serif";
+  ctx.fillText("COMBO ×" + S.mult, W - 32, 42);
+  ctx.font = "900 34px 'Trebuchet MS',sans-serif"; ctx.fillStyle = "#ffb35c";
+  ctx.fillText(String(S.combo), W - 32, 86);
+  // lives as flames
+  for (let i = 0; i < 3; i++) {
+    const x = 40 + i * 34, y = 140, on = i < S.lives;
+    ctx.fillStyle = on ? "#ff7b2e" : "rgba(255,255,255,.16)";
+    ctx.beginPath(); ctx.ellipse(x, y, 11, 15, 0, 0, 7); ctx.fill();
+    if (on) { ctx.fillStyle = "#ffc93c"; ctx.beginPath(); ctx.ellipse(x, y + 3, 5.5, 8, 0, 0, 7); ctx.fill(); }
+  }
+}
+function drawCenter(title, lines, accent) {
+  ctx.fillStyle = "rgba(10,4,14,.62)"; ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = "center";
+  ctx.font = "900 74px 'Trebuchet MS',sans-serif";
+  ctx.fillStyle = accent; ctx.fillText(title, W / 2, 400);
+  ctx.font = "700 27px 'Trebuchet MS',sans-serif"; ctx.fillStyle = "#ffe9c9";
+  lines.forEach((ln, i) => ctx.fillText(ln, W / 2, 462 + i * 40));
+}
+function draw() {
+  ctx.save();
+  if (S.shake > 0) ctx.translate(rr(-7, 7) * S.shake, rr(-5, 5) * S.shake);
+  drawBackdrop();
+  for (const it of S.items) drawItem(it);
+  drawWok();
+  for (const p of S.parts) {
+    ctx.globalAlpha = Math.max(0, p.life * 1.6);
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, 7); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  ctx.textAlign = "center";
+  for (const f of S.floats) {
+    ctx.globalAlpha = Math.min(1, f.life * 2);
+    ctx.font = (f.big ? "900 40px" : "800 27px") + " 'Trebuchet MS',sans-serif";
+    ctx.fillStyle = f.color; ctx.fillText(f.text, f.x, f.y);
+  }
+  ctx.globalAlpha = 1;
+  drawHUD();
+  if (S.flash > 0) { ctx.fillStyle = "rgba(255,40,60," + (S.flash * 0.16) + ")"; ctx.fillRect(0, 0, W, H); }
+  if (S.mode === "title")
+    drawCenter("WOK STAR", ["Slide the wok. Catch the flavor.", "🌶 chili +5   🍳 egg +3   🍜 noodle +1", "golden spatula +10 and +1 life", "", "Tap or press SPACE to cook"], "#ffd94d");
+  else if (S.mode === "over")
+    drawCenter("KITCHEN CLOSED", ["Score  " + S.score, "Best  " + S.best, "Caught " + S.caught + "  ·  missed " + S.missed, "", "Tap to cook again"], "#ff8a5c");
+  ctx.restore();
+}
+
+/* ---------- loops + demo hooks (used for the video capture) ---------- */
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  if (!S.demo) { step(dt); draw(); }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+window.__demo = function (s) {
+  seed = s >>> 0; reset(); S.demo = true; start(); draw();
+};
+window.__step = function (ms) { step(ms / 1000); draw(); };
+window.__state = function () {
+  return { mode: S.mode, score: S.score, lives: S.lives, combo: S.combo, mult: S.mult,
+           caught: S.caught, missed: S.missed, items: S.items.length, t: +S.t.toFixed(2) };
+};
+window.__start = function () { if (S.mode === "title") start(); };
+draw();
+</script>
+</body>
+</html>
